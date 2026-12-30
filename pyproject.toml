@@ -6,6 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "forks"
 version = "0.1.0"
 description = "Deterministic sensitivity testing and verifiable receipts for analytical queries"
+license = { text = "Apache-2.0" }
 requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.0.0",
