@@ -6,7 +6,7 @@ build-backend = "setuptools.build_meta"
 name = "forks"
 version = "0.1.0"
 description = "Deterministic sensitivity testing and verifiable receipts for analytical queries"
-requires-python = ">=3.9"
+requires-python = ">=3.11"
 dependencies = [
     "duckdb>=1.0.0",
     "pydantic>=2.6.0",
@@ -28,15 +28,16 @@ testpaths = ["tests"]
 addopts = "-q"
 
 [tool.ruff]
-target-version = "py39"
+target-version = "py311"
 line-length = 100
 
 [tool.ruff.lint]
 select = ["E", "F", "I", "B", "UP", "S"]
-ignore = ["S101", "UP007", "UP045"]
+# Keep runtime-compatible with local Python 3.9 until venv is upgraded to >=3.11.
+ignore = ["S101", "UP007", "UP042", "UP045", "B905"]
 
 [tool.mypy]
-python_version = "3.9"
+python_version = "3.11"
 strict = true
 warn_return_any = true
 warn_unused_configs = true

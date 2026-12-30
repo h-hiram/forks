@@ -4,7 +4,7 @@ import importlib.metadata
 import platform
 from decimal import Decimal
 from pathlib import Path
-from typing import Optional
+from typing import Literal, Optional
 
 from pydantic import BaseModel, ConfigDict
 
@@ -47,6 +47,16 @@ class ForkRecord(BaseModel):
     reason: str
 
 
+class AnalyticalChoices(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    exclusion_null_handling: Literal["keep_nulls"] = "keep_nulls"
+    timezone: str = "UTC"
+    negative_baseline_formula: Literal["(after - before) / abs(before) * 100"] = (
+        "(after - before) / abs(before) * 100"
+    )
+
+
 class Receipt(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -55,6 +65,7 @@ class Receipt(BaseModel):
     dataset_filename: str
     dataset_sha256: str
     thresholds: VerdictConfig
+    analytical_choices: AnalyticalChoices
     plan: AnalysisPlan
     baseline: QueryExecutionRecord
     forks: tuple[ForkRecord, ...]
@@ -109,6 +120,16 @@ def replay_receipt(receipt_path: Path, csv_path: Path) -> ReplayResult:
         )
 
     replayed = run_analysis(csv_path=csv_path, plan=original.plan, config=original.thresholds)
+    if replayed.dataset_sha256 != original.dataset_sha256:
+        return ReplayResult(
+            matched=False,
+            sha256_matched=False,
+            mismatches=(
+                f"Dataset SHA-256 changed during replay: expected {original.dataset_sha256}, "
+                f"got {replayed.dataset_sha256}",
+            ),
+            replayed_receipt=None,
+        )
     mismatches: list[str] = []
 
     if replayed.schema_version != original.schema_version:
@@ -116,6 +137,8 @@ def replay_receipt(receipt_path: Path, csv_path: Path) -> ReplayResult:
             f"Schema version differed on replay: expected {original.schema_version}, "
             f"got {replayed.schema_version}"
         )
+    if replayed.analytical_choices != original.analytical_choices:
+        mismatches.append("Analytical choices differed on replay.")
     if replayed.baseline != original.baseline:
         mismatches.append("Baseline execution record differed on replay.")
     if replayed.forks != original.forks:

@@ -11,6 +11,7 @@ from forks.engine.compile import CompiledQuery, SqlParam, compile_sum_comparison
 from forks.engine.loader import load_csv
 from forks.engine.plan import AnalysisPlan, validate_plan_against_schema
 from forks.engine.receipt import (
+    AnalyticalChoices,
     ForkRecord,
     QueryExecutionRecord,
     Receipt,
@@ -92,8 +93,14 @@ def run_analysis(
     try:
         validate_plan_against_schema(plan, loaded.schema)
 
+        date_col_info = loaded.schema.columns[plan.date_column]
+        utc_offset = date_col_info.utc_offset_minutes if date_col_info.is_timestamptz else None
+        tz_label = date_col_info.timezone_label if date_col_info.is_timestamptz else "UTC"
+
         # 1. Baseline query
-        baseline_compiled = compile_sum_comparison(plan, deduplicate=False)
+        baseline_compiled = compile_sum_comparison(
+            plan, deduplicate=False, utc_offset_minutes=utc_offset
+        )
         baseline_summary, baseline_record = _execute_compiled(loaded.connection, baseline_compiled)
 
         # 2. Duplicates fork rule: skip if baseline already fails data requirements,
@@ -119,7 +126,9 @@ def run_analysis(
                 )
             )
         elif loaded.schema.has_exact_duplicates:
-            dup_compiled = compile_sum_comparison(plan, deduplicate=True)
+            dup_compiled = compile_sum_comparison(
+                plan, deduplicate=True, utc_offset_minutes=utc_offset
+            )
             dup_summary, dup_record = _execute_compiled(loaded.connection, dup_compiled)
             slice_had_duplicates = (
                 dup_summary.before_rows != baseline_summary.before_rows
@@ -175,6 +184,10 @@ def run_analysis(
             dataset_filename=loaded.schema.filename,
             dataset_sha256=loaded.schema.sha256,
             thresholds=verdict_config,
+            analytical_choices=AnalyticalChoices(
+                exclusion_null_handling="keep_nulls",
+                timezone=tz_label,
+            ),
             plan=plan,
             baseline=baseline_record,
             forks=tuple(fork_records),

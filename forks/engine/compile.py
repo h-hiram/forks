@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from datetime import date
-from typing import Union
+from typing import Optional, Union
 
 from sqlglot import exp
 
@@ -19,12 +19,31 @@ class CompiledQuery:
 
 
 def _build_date_condition(
-    date_column: str, period: DateRange, params: list[SqlParam]
+    date_column: str,
+    period: DateRange,
+    params: list[SqlParam],
+    *,
+    utc_offset_minutes: Optional[int] = None,
 ) -> exp.Condition:
-    date_expr = exp.Cast(
-        this=exp.column(date_column, quoted=True),
-        to=exp.DataType.build("DATE"),
-    )
+    col_expr: exp.Expression = exp.column(date_column, quoted=True)
+    if utc_offset_minutes is not None and utc_offset_minutes != 0:
+        # Convert TIMESTAMPTZ to UTC naive timestamp, then shift by the dataset's uniform
+        # fixed offset so local calendar dates at month boundaries are preserved.
+        utc_naive = exp.AtTimeZone(
+            this=col_expr,
+            zone=exp.Literal.string("UTC"),
+        )
+        shifted = exp.Add(
+            this=exp.Paren(this=utc_naive),
+            expression=exp.Interval(
+                this=exp.Literal.number(utc_offset_minutes),
+                unit=exp.Var(this="MINUTE"),
+            ),
+        )
+        date_expr = exp.Cast(this=shifted, to=exp.DataType.build("DATE"))
+    else:
+        date_expr = exp.Cast(this=col_expr, to=exp.DataType.build("DATE"))
+
     gte = exp.GTE(this=date_expr, expression=exp.Placeholder())
     lte = exp.LTE(this=date_expr.copy(), expression=exp.Placeholder())
     params.append(period.start)
@@ -63,7 +82,12 @@ def _build_filter_condition(flt: FilterSpec, params: list[SqlParam]) -> exp.Expr
     raise ValueError(f"Unsupported filter op: {flt.op}")
 
 
-def compile_sum_comparison(plan: AnalysisPlan, *, deduplicate: bool = False) -> CompiledQuery:
+def compile_sum_comparison(
+    plan: AnalysisPlan,
+    *,
+    deduplicate: bool = False,
+    utc_offset_minutes: Optional[int] = None,
+) -> CompiledQuery:
     """Compile a validated AnalysisPlan (sum, before/after) into a DuckDB SQL AST.
 
     Uses sqlglot ASTs with quoted identifiers and positional `?` placeholders exclusively.
@@ -77,25 +101,33 @@ def compile_sum_comparison(plan: AnalysisPlan, *, deduplicate: bool = False) -> 
         to=exp.DataType.build(MONEY_DECIMAL_TYPE),
     )
 
-    before_cond = _build_date_condition(plan.date_column, plan.before, params)
+    before_cond = _build_date_condition(
+        plan.date_column, plan.before, params, utc_offset_minutes=utc_offset_minutes
+    )
     before_count_expr = exp.Filter(
         this=exp.Count(this=metric_col.copy()),
         expression=exp.Where(this=before_cond),
     ).as_("before_rows")
 
-    before_sum_cond = _build_date_condition(plan.date_column, plan.before, params)
+    before_sum_cond = _build_date_condition(
+        plan.date_column, plan.before, params, utc_offset_minutes=utc_offset_minutes
+    )
     before_sum_expr = exp.Filter(
         this=exp.Sum(this=metric_decimal),
         expression=exp.Where(this=before_sum_cond),
     ).as_("before_value")
 
-    after_cond = _build_date_condition(plan.date_column, plan.after, params)
+    after_cond = _build_date_condition(
+        plan.date_column, plan.after, params, utc_offset_minutes=utc_offset_minutes
+    )
     after_count_expr = exp.Filter(
         this=exp.Count(this=metric_col.copy()),
         expression=exp.Where(this=after_cond),
     ).as_("after_rows")
 
-    after_sum_cond = _build_date_condition(plan.date_column, plan.after, params)
+    after_sum_cond = _build_date_condition(
+        plan.date_column, plan.after, params, utc_offset_minutes=utc_offset_minutes
+    )
     after_sum_expr = exp.Filter(
         this=exp.Sum(this=metric_decimal.copy()),
         expression=exp.Where(this=after_sum_cond),

@@ -30,6 +30,14 @@ class VerdictConfig(BaseModel):
             "Maximum allowed shift in percentage points before a finding becomes 'Depends'."
         ),
     )
+    min_meaningful_change_pp: Decimal = Field(
+        default=Decimal("0.5"),
+        ge=Decimal("0"),
+        description=(
+            "Deadband around 0%: if both baseline and fork are strictly within +/- this "
+            "threshold, a sign change (e.g. +0.1% vs -0.1%) is treated as no meaningful change."
+        ),
+    )
     min_rows: int = Field(
         default=30,
         ge=1,
@@ -56,6 +64,7 @@ class ForkEvaluation:
     pp_diff: Optional[Decimal]
     triggered_depends: bool
     reason: str
+    within_deadband: bool = False
 
 
 @dataclass(frozen=True)
@@ -146,7 +155,29 @@ def evaluate_fork(
         ctx.rounding = _DECIMAL_ROUNDING
         pp_diff = abs(fork_summary.pct_change - baseline.pct_change)
 
-    flipped = _directions_flip(baseline.pct_change, fork_summary.pct_change)
+    both_in_deadband = (
+        abs(baseline.pct_change) < config.min_meaningful_change_pp
+        and abs(fork_summary.pct_change) < config.min_meaningful_change_pp
+    )
+    if both_in_deadband and pp_diff <= config.pp_tolerance:
+        return ForkEvaluation(
+            rule=rule,
+            applied=True,
+            summary=fork_summary,
+            pp_diff=pp_diff,
+            triggered_depends=False,
+            within_deadband=True,
+            reason=(
+                f"No meaningful change under '{rule}': baseline "
+                f"{_fmt_decimal(baseline.pct_change)}% vs fork "
+                f"{_fmt_decimal(fork_summary.pct_change)}% "
+                f"(both within +/-{_fmt_decimal(config.min_meaningful_change_pp)} pp deadband)."
+            ),
+        )
+
+    flipped = (not both_in_deadband) and _directions_flip(
+        baseline.pct_change, fork_summary.pct_change
+    )
     exceeds = pp_diff > config.pp_tolerance
 
     if flipped:
@@ -215,11 +246,30 @@ def decide_verdict(
         reasons = "; ".join(fe.reason for fe in triggered)
         return VerdictDecision(verdict=Verdict.DEPENDS, reason=reasons)
 
-    applied_count = sum(1 for fe in fork_evaluations if fe.applied)
+    applied_forks = [fe for fe in fork_evaluations if fe.applied]
+    applied_count = len(applied_forks)
     if applied_count == 0:
+        if abs(baseline.pct_change) < config.min_meaningful_change_pp:
+            return VerdictDecision(
+                verdict=Verdict.HOLDS,
+                reason=(
+                    f"Holds (no meaningful change: {_fmt_decimal(baseline.pct_change)}% "
+                    f"is within +/-{_fmt_decimal(config.min_meaningful_change_pp)} pp); "
+                    "no applicable fork rules were triggered."
+                ),
+            )
         return VerdictDecision(
             verdict=Verdict.HOLDS,
             reason="Holds; no applicable fork rules were triggered on this dataset.",
+        )
+
+    if all(fe.within_deadband for fe in applied_forks):
+        return VerdictDecision(
+            verdict=Verdict.HOLDS,
+            reason=(
+                f"Holds (no meaningful change across {applied_count} applied fork rule(s) "
+                f"within +/-{_fmt_decimal(config.min_meaningful_change_pp)} pp deadband)."
+            ),
         )
 
     return VerdictDecision(

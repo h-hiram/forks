@@ -18,6 +18,9 @@ class ColumnSchemaLike(Protocol):
     @property
     def is_temporal(self) -> bool: ...
 
+    @property
+    def has_ambiguous_dates(self) -> bool: ...
+
 
 class DatasetSchemaLike(Protocol):
     @property
@@ -125,4 +128,10 @@ def validate_plan_against_schema(plan: AnalysisPlan, schema: DatasetSchemaLike) 
     if not cols[plan.date_column].is_temporal:
         raise PlanValidationError(
             f"Date column '{plan.date_column}' must be a DATE or TIMESTAMP column"
+        )
+
+    if cols[plan.date_column].has_ambiguous_dates:
+        raise PlanValidationError(
+            f"Date column '{plan.date_column}' contains ambiguous slash dates "
+            f"(e.g. '03/04/2026' could be MM/DD/YYYY or DD/MM/YYYY); use ISO YYYY-MM-DD."
         )

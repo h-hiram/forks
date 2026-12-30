@@ -1,11 +1,14 @@
 from __future__ import annotations
 
 import hashlib
+import re
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
+from typing import Optional
 
 import duckdb
+from sqlglot import exp
 
 _FLOAT_TYPE_PREFIXES = ("DOUBLE", "FLOAT", "REAL")
 _NUMERIC_TYPE_PREFIXES = (
@@ -30,11 +33,19 @@ _TEMPORAL_TYPE_PREFIXES = ("DATE", "TIMESTAMP")
 # High-precision fixed-point type used for all decimal/monetary columns.
 MONEY_DECIMAL_TYPE = "DECIMAL(38, 10)"
 
+# Matches ambiguous non-ISO dates like 03/04/2026, 03/04/26, 03-04-2026 (not ISO YYYY-MM-DD).
+_AMBIG_DATE_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})(?:\s.*)?$")
+# Matches Z, +03:00, +0300, +03, -05:00, -05.
+_ISO_OFFSET_RE = re.compile(r"(Z|[+-]\d{2}(?::?\d{2})?)$")
+
 
 @dataclass(frozen=True)
 class ColumnInfo:
     name: str
     duckdb_type: str
+    has_ambiguous_dates: bool = False
+    utc_offset_minutes: Optional[int] = None
+    timezone_label: str = "UTC"
 
     @property
     def is_numeric(self) -> bool:
@@ -45,6 +56,11 @@ class ColumnInfo:
     def is_temporal(self) -> bool:
         upper = self.duckdb_type.upper()
         return upper.startswith(_TEMPORAL_TYPE_PREFIXES)
+
+    @property
+    def is_timestamptz(self) -> bool:
+        upper = self.duckdb_type.upper()
+        return "WITH TIME ZONE" in upper or upper == "TIMESTAMPTZ"
 
 
 @dataclass(frozen=True)
@@ -81,6 +97,80 @@ def compute_file_sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def _parse_offset_minutes(offset_str: str) -> tuple[int, str]:
+    if offset_str == "Z":
+        return 0, "UTC"
+    sign = 1 if offset_str[0] == "+" else -1
+    digits = offset_str[1:].replace(":", "")
+    hours = int(digits[:2])
+    minutes = int(digits[2:4]) if len(digits) == 4 else 0
+    normalized_label = f"{offset_str[0]}{hours:02d}:{minutes:02d}"
+    return sign * (hours * 60 + minutes), normalized_label
+
+
+def _inspect_temporal_columns(
+    conn: duckdb.DuckDBPyConnection,
+    staged_csv: Path,
+    temporal_cols: list[str],
+) -> dict[str, tuple[bool, Optional[int], str]]:
+    """Inspect raw string values for temporal columns using DuckDB's own CSV parser
+    (matching delimiter, BOM, quoting, and duplicate-header handling identically) to detect:
+    1. Ambiguous NN/NN/YYYY or NN-NN-YYYY dates (where no row has a day > 12 to disambiguate).
+    2. Uniform explicit UTC offsets (e.g. +03:00, -05, Z); mixed offset+naive falls back to UTC.
+    """
+    if not temporal_cols:
+        return {}
+
+    raw_rel = conn.read_csv(str(staged_csv), all_varchar=True, sample_size=-1)
+    raw_rel.create_view("_raw_temporal_probe", replace=True)
+    try:
+        select_expr = exp.select(
+            *(exp.column(c, quoted=True) for c in temporal_cols)
+        ).from_(exp.Table(this=exp.to_identifier("_raw_temporal_probe", quoted=True)))
+        rows = conn.execute(select_expr.sql(dialect="duckdb")).fetchall()
+    finally:
+        conn.execute('DROP VIEW IF EXISTS "_raw_temporal_probe"')
+
+    ambig_seen = [False] * len(temporal_cols)
+    ambig_disambiguated = [False] * len(temporal_cols)
+    offsets_seen: list[set[tuple[int, str]]] = [set() for _ in temporal_cols]
+    naive_seen = [False] * len(temporal_cols)
+
+    for row in rows:
+        for idx, raw_val in enumerate(row):
+            if raw_val is None:
+                continue
+            val = str(raw_val).strip()
+            if not val:
+                continue
+
+            m_ambig = _AMBIG_DATE_RE.match(val)
+            if m_ambig:
+                ambig_seen[idx] = True
+                p1, p2 = int(m_ambig.group(1)), int(m_ambig.group(2))
+                if p1 > 12 or p2 > 12:
+                    ambig_disambiguated[idx] = True
+
+            m_off = _ISO_OFFSET_RE.search(val)
+            if m_off:
+                offsets_seen[idx].add(_parse_offset_minutes(m_off.group(1)))
+            else:
+                naive_seen[idx] = True
+
+    results: dict[str, tuple[bool, Optional[int], str]] = {}
+    for idx, col in enumerate(temporal_cols):
+        ambiguous = ambig_seen[idx] and not ambig_disambiguated[idx]
+        offs = offsets_seen[idx]
+        if len(offs) == 1 and not naive_seen[idx]:
+            minutes, label = next(iter(offs))
+            results[col] = (ambiguous, minutes, label)
+        elif len(offs) >= 1:
+            results[col] = (ambiguous, 0, "UTC (mixed offsets normalized)")
+        else:
+            results[col] = (ambiguous, None, "UTC")
+    return results
+
+
 def _harden_before_load(conn: duckdb.DuckDBPyConnection) -> None:
     """Pin deterministic UTC timezone and disable extension autoloading before ingesting CSV."""
     conn.execute("SET TimeZone = 'UTC'")
@@ -105,9 +195,6 @@ def load_csv(csv_path: Path) -> LoadedDataset:
     if not resolved.is_file():
         raise FileNotFoundError(f"CSV file not found: {resolved}")
 
-    # Read once into memory so SHA-256 and DuckDB ingestion see identical bytes.
-    # Stage into a private temp file named `input.csv` so TOCTOU races and DuckDB
-    # filename glob expansion ([], *, ?) are eliminated with zero extra dependencies.
     raw_bytes = resolved.read_bytes()
     file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
 
@@ -119,16 +206,16 @@ def load_csv(csv_path: Path) -> LoadedDataset:
             staged_csv = Path(tmp_dir) / "input.csv"
             staged_csv.write_bytes(raw_bytes)
 
-            # Step 1: Probe inferred types from staged snapshot.
             probe_rel = conn.read_csv(str(staged_csv), sample_size=-1)
             dtype_overrides: dict[str, str] = {}
+            temporal_cols: list[str] = []
             for col_name, col_type in zip(probe_rel.columns, probe_rel.types):
                 type_str = str(col_type).upper()
                 if type_str.startswith(_FLOAT_TYPE_PREFIXES):
                     dtype_overrides[col_name] = MONEY_DECIMAL_TYPE
+                if type_str.startswith(_TEMPORAL_TYPE_PREFIXES):
+                    temporal_cols.append(col_name)
 
-            # Step 2: Materialize `data` with DECIMAL overrides so money values are parsed
-            # directly from CSV text into exact fixed-point decimals (no IEEE-754 drift).
             if dtype_overrides:
                 data_rel = conn.read_csv(
                     str(staged_csv),
@@ -139,15 +226,25 @@ def load_csv(csv_path: Path) -> LoadedDataset:
                 data_rel = probe_rel
             data_rel.create("data")
 
-        # Step 3: Lock down DuckDB immediately after table creation.
+            temporal_meta = _inspect_temporal_columns(conn, staged_csv, temporal_cols)
+
         _lock_after_load(conn)
 
-        # Step 4: Profile schema & exact duplicate count under the locked connection.
         describe_rows = conn.execute('DESCRIBE "data"').fetchall()
-        columns = {
-            str(row[0]): ColumnInfo(name=str(row[0]), duckdb_type=str(row[1]))
-            for row in describe_rows
-        }
+        columns: dict[str, ColumnInfo] = {}
+        for row in describe_rows:
+            name, dtype = str(row[0]), str(row[1])
+            if name in temporal_meta:
+                ambiguous, off_min, tz_label = temporal_meta[name]
+                columns[name] = ColumnInfo(
+                    name=name,
+                    duckdb_type=dtype,
+                    has_ambiguous_dates=ambiguous,
+                    utc_offset_minutes=off_min,
+                    timezone_label=tz_label,
+                )
+            else:
+                columns[name] = ColumnInfo(name=name, duckdb_type=dtype)
 
         row_count_res = conn.execute('SELECT COUNT(*) FROM "data"').fetchone()
         distinct_res = conn.execute(
