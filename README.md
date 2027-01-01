@@ -31,7 +31,11 @@ Every run produces a verifiable `.forks.json` receipt with the dataset SHA-256 h
   - `Depends` — an applied fork flips the direction (outside the `±0.5 pp` deadband), shifts the change by more than `pp_tolerance` percentage points (default `2.0 pp`), or drops a period below `min_rows`.
   - `Holds` — the direction stays consistent and every applied fork stays within `pp_tolerance` (or both baseline and fork are within the deadband, reported as no meaningful change).
 - **Date & timezone guardrails:** rejects ambiguous non-ISO dates like `03/04/2026` instead of letting DuckDB guess `MM/DD` vs `DD/MM`, and preserves uniform explicit UTC offsets (such as `+03:00`) across month boundaries.
-- **Replayable receipts & CLI:** `forks run` and `forks replay`.
+- **Saved definitions (`definitions.yaml`):** lock filters (`testable: false`) once and apply them across runs via `yaml.safe_load`; receipts record `applied_definitions` and verify them on replay.
+- **Root-cause breakdown & Simpson's paradox detection:** ranks segment drivers by impact (`delta` and `contribution_pct`) and flags when the overall change and every segment point in opposite directions.
+- **Local PII scanner & schema-only LLM planner:** scans column names (including `camelCase`) and cell values for emails, phones, SSNs, Luhn-valid credit cards, IPv4s, and DOBs locally before sending *only* sanitized schema metadata to any OpenAI-compatible LLM (`ask_csv`) — never raw rows, never PII values.
+- **Adversarial security test suite:** `tests/test_attacks.py` verifies SQLi headers/values, prompt-injected cells, CSV formulas, DuckDB lockdown escapes, YAML RCE payloads, and SSRF protection.
+- **Replayable receipts & CLI:** `forks run` (with optional `--definitions`), `forks replay`, and `forks scan-pii`.
 
 ## Security model (and its limits)
 
