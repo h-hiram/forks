@@ -35,8 +35,10 @@ MONEY_DECIMAL_TYPE = "DECIMAL(38, 10)"
 
 # Matches ambiguous non-ISO dates like 03/04/2026, 03/04/26, 03-04-2026 (not ISO YYYY-MM-DD).
 _AMBIG_DATE_RE = re.compile(r"^(\d{1,2})[/-](\d{1,2})[/-](\d{2}|\d{4})(?:\s.*)?$")
-# Matches Z, +03:00, +0300, +03, -05:00, -05.
-_ISO_OFFSET_RE = re.compile(r"(Z|[+-]\d{2}(?::?\d{2})?)$")
+# Anchored to a time component so plain YYYY-MM-DD dates never false-match as -DD offsets.
+_ISO_OFFSET_RE = re.compile(
+    r"(?:[T ]\d{2}:\d{2}(?::\d{2}(?:\.\d+)?)?)(Z|[+-]\d{2}(?::?\d{2})?)$"
+)
 
 
 @dataclass(frozen=True)
@@ -97,6 +99,18 @@ def compute_file_sha256(path: Path) -> str:
     return hasher.hexdigest()
 
 
+def _stage_and_hash_csv(src: Path, dst: Path) -> str:
+    """Stream-copy CSV to a private temp file while computing SHA-256 in a single pass
+    (eliminating TOCTOU, filename glob expansion, and duplicate full-file RAM buffering).
+    """
+    hasher = hashlib.sha256()
+    with src.open("rb") as fin, dst.open("wb") as fout:
+        for chunk in iter(lambda: fin.read(65536), b""):
+            hasher.update(chunk)
+            fout.write(chunk)
+    return hasher.hexdigest()
+
+
 def _parse_offset_minutes(offset_str: str) -> tuple[int, str]:
     if offset_str == "Z":
         return 0, "UTC"
@@ -121,7 +135,7 @@ def _inspect_temporal_columns(
     if not temporal_cols:
         return {}
 
-    raw_rel = conn.read_csv(str(staged_csv), all_varchar=True, sample_size=-1)
+    raw_rel = conn.read_csv(str(staged_csv), all_varchar=True, header=True, sample_size=-1)
     raw_rel.create_view("_raw_temporal_probe", replace=True)
     try:
         select_expr = exp.select(
@@ -172,8 +186,9 @@ def _inspect_temporal_columns(
 
 
 def _harden_before_load(conn: duckdb.DuckDBPyConnection) -> None:
-    """Pin deterministic UTC timezone and disable extension autoloading before ingesting CSV."""
+    """Pin deterministic UTC timezone, single-threaded execution, and disable extension loading."""
     conn.execute("SET TimeZone = 'UTC'")
+    conn.execute("SET threads = 1")
     conn.execute("SET autoinstall_known_extensions = false")
     conn.execute("SET autoload_known_extensions = false")
     conn.execute("SET allow_community_extensions = false")
@@ -187,7 +202,7 @@ def _lock_after_load(conn: duckdb.DuckDBPyConnection) -> None:
 
 
 def load_csv(csv_path: Path) -> LoadedDataset:
-    """Read CSV bytes once (eliminating TOCTOU and DuckDB filename glob expansion),
+    """Stream-stage CSV once (eliminating TOCTOU and DuckDB filename glob expansion),
     compute SHA-256, load into an isolated in-memory DuckDB instance with DECIMAL promotion
     for floating-point money columns, lock down DuckDB, and profile the schema.
     """
@@ -195,16 +210,13 @@ def load_csv(csv_path: Path) -> LoadedDataset:
     if not resolved.is_file():
         raise FileNotFoundError(f"CSV file not found: {resolved}")
 
-    raw_bytes = resolved.read_bytes()
-    file_sha256 = hashlib.sha256(raw_bytes).hexdigest()
-
     conn = duckdb.connect(database=":memory:")
     try:
         _harden_before_load(conn)
 
         with tempfile.TemporaryDirectory(prefix="forks_") as tmp_dir:
             staged_csv = Path(tmp_dir) / "input.csv"
-            staged_csv.write_bytes(raw_bytes)
+            file_sha256 = _stage_and_hash_csv(resolved, staged_csv)
 
             probe_rel = conn.read_csv(str(staged_csv), sample_size=-1)
             dtype_overrides: dict[str, str] = {}

@@ -10,8 +10,8 @@ from pydantic import BaseModel, ConfigDict, Field
 
 # Fixed local Decimal context so percentage math is 100% deterministic
 # regardless of process-global decimal.getcontext() settings.
-_DECIMAL_PREC = 28
-_DECIMAL_ROUNDING = decimal.ROUND_HALF_EVEN
+DECIMAL_PREC = 28
+DECIMAL_ROUNDING = decimal.ROUND_HALF_EVEN
 
 
 class Verdict(str, Enum):
@@ -73,7 +73,7 @@ class VerdictDecision:
     reason: str
 
 
-def _fmt_decimal(value: Decimal) -> str:
+def fmt_decimal(value: Decimal) -> str:
     """Format Decimal cleanly without truncating tight tolerances (e.g. 0.004 stays '0.004')."""
     normalized = value.normalize()
     if normalized == Decimal("0"):
@@ -95,8 +95,8 @@ def compute_pct_change(
     if before_value == Decimal("0"):
         return None
     with decimal.localcontext() as ctx:
-        ctx.prec = _DECIMAL_PREC
-        ctx.rounding = _DECIMAL_ROUNDING
+        ctx.prec = DECIMAL_PREC
+        ctx.rounding = DECIMAL_ROUNDING
         return ((after_value - before_value) / abs(before_value)) * Decimal("100")
 
 
@@ -141,18 +141,22 @@ def evaluate_fork(
         )
 
     if fork_summary.pct_change is None:
+        if fork_summary.after_value is None:
+            undef_detail = "empty or zero-denominator after period"
+        else:
+            undef_detail = "zero or empty before period"
         return ForkEvaluation(
             rule=rule,
             applied=True,
             summary=fork_summary,
             pp_diff=None,
             triggered_depends=True,
-            reason=f"Rule '{rule}' made percentage change undefined (zero or empty before period).",
+            reason=f"Rule '{rule}' made percentage change undefined ({undef_detail}).",
         )
 
     with decimal.localcontext() as ctx:
-        ctx.prec = _DECIMAL_PREC
-        ctx.rounding = _DECIMAL_ROUNDING
+        ctx.prec = DECIMAL_PREC
+        ctx.rounding = DECIMAL_ROUNDING
         pp_diff = abs(fork_summary.pct_change - baseline.pct_change)
 
     both_in_deadband = (
@@ -169,9 +173,9 @@ def evaluate_fork(
             within_deadband=True,
             reason=(
                 f"No meaningful change under '{rule}': baseline "
-                f"{_fmt_decimal(baseline.pct_change)}% vs fork "
-                f"{_fmt_decimal(fork_summary.pct_change)}% "
-                f"(both within +/-{_fmt_decimal(config.min_meaningful_change_pp)} pp deadband)."
+                f"{fmt_decimal(baseline.pct_change)}% vs fork "
+                f"{fmt_decimal(fork_summary.pct_change)}% "
+                f"(both within +/-{fmt_decimal(config.min_meaningful_change_pp)} pp deadband)."
             ),
         )
 
@@ -188,9 +192,9 @@ def evaluate_fork(
             pp_diff=pp_diff,
             triggered_depends=True,
             reason=(
-                f"Direction flipped under '{rule}': baseline {_fmt_decimal(baseline.pct_change)}% "
-                f"vs fork {_fmt_decimal(fork_summary.pct_change)}% "
-                f"(diff={_fmt_decimal(pp_diff)} pp)."
+                f"Direction flipped under '{rule}': baseline {fmt_decimal(baseline.pct_change)}% "
+                f"vs fork {fmt_decimal(fork_summary.pct_change)}% "
+                f"(diff={fmt_decimal(pp_diff)} pp)."
             ),
         )
 
@@ -202,8 +206,8 @@ def evaluate_fork(
             pp_diff=pp_diff,
             triggered_depends=True,
             reason=(
-                f"Change shifted by {_fmt_decimal(pp_diff)} pp under '{rule}', "
-                f"exceeding pp_tolerance={_fmt_decimal(config.pp_tolerance)} pp."
+                f"Change shifted by {fmt_decimal(pp_diff)} pp under '{rule}', "
+                f"exceeding pp_tolerance={fmt_decimal(config.pp_tolerance)} pp."
             ),
         )
 
@@ -214,8 +218,8 @@ def evaluate_fork(
         pp_diff=pp_diff,
         triggered_depends=False,
         reason=(
-            f"Stable under '{rule}': shifted by {_fmt_decimal(pp_diff)} pp "
-            f"(<= {_fmt_decimal(config.pp_tolerance)} pp tolerance)."
+            f"Stable under '{rule}': shifted by {fmt_decimal(pp_diff)} pp "
+            f"(<= {fmt_decimal(config.pp_tolerance)} pp tolerance)."
         ),
     )
 
@@ -236,10 +240,16 @@ def decide_verdict(
         )
 
     if baseline.pct_change is None:
-        return VerdictDecision(
-            verdict=Verdict.NOT_ENOUGH_DATA,
-            reason="Baseline before-period total is zero or empty; percentage change is undefined.",
-        )
+        if baseline.after_value is None:
+            reason = (
+                "Baseline after-period metric is undefined (empty or zero denominator); "
+                "percentage change cannot be computed."
+            )
+        else:
+            reason = (
+                "Baseline before-period total is zero or empty; percentage change is undefined."
+            )
+        return VerdictDecision(verdict=Verdict.NOT_ENOUGH_DATA, reason=reason)
 
     triggered = [fe for fe in fork_evaluations if fe.applied and fe.triggered_depends]
     if triggered:
@@ -253,8 +263,8 @@ def decide_verdict(
             return VerdictDecision(
                 verdict=Verdict.HOLDS,
                 reason=(
-                    f"Holds (no meaningful change: {_fmt_decimal(baseline.pct_change)}% "
-                    f"is within +/-{_fmt_decimal(config.min_meaningful_change_pp)} pp); "
+                    f"Holds (no meaningful change: {fmt_decimal(baseline.pct_change)}% "
+                    f"is within +/-{fmt_decimal(config.min_meaningful_change_pp)} pp); "
                     "no applicable fork rules were triggered."
                 ),
             )
@@ -268,7 +278,7 @@ def decide_verdict(
             verdict=Verdict.HOLDS,
             reason=(
                 f"Holds (no meaningful change across {applied_count} applied fork rule(s) "
-                f"within +/-{_fmt_decimal(config.min_meaningful_change_pp)} pp deadband)."
+                f"within +/-{fmt_decimal(config.min_meaningful_change_pp)} pp deadband)."
             ),
         )
 
@@ -276,6 +286,6 @@ def decide_verdict(
         verdict=Verdict.HOLDS,
         reason=(
             f"Holds across {applied_count} applied fork rule(s) "
-            f"within {_fmt_decimal(config.pp_tolerance)} pp tolerance."
+            f"within {fmt_decimal(config.pp_tolerance)} pp tolerance."
         ),
     )

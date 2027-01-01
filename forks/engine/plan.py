@@ -2,7 +2,7 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 from datetime import date
-from typing import Literal, Optional, Protocol
+from typing import Annotated, Literal, Optional, Protocol, Union
 
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
@@ -34,8 +34,32 @@ class SumMetric(BaseModel):
     column: str = Field(min_length=1)
 
 
-# Discriminated-union-ready alias; future milestones extend this with Avg/Count/Ratio.
-MetricSpec = SumMetric
+class AvgMetric(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    op: Literal["avg"]
+    column: str = Field(min_length=1)
+
+
+class CountMetric(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    op: Literal["count"]
+    column: Optional[str] = Field(default=None, min_length=1)
+
+
+class RatioMetric(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    op: Literal["ratio"]
+    numerator: str = Field(min_length=1)
+    denominator: str = Field(min_length=1)
+
+
+MetricSpec = Annotated[
+    Union[SumMetric, AvgMetric, CountMetric, RatioMetric],
+    Field(discriminator="op"),
+]
 
 
 class DateRange(BaseModel):
@@ -93,23 +117,27 @@ class AnalysisPlan(BaseModel):
 
 
 def validate_plan_against_schema(plan: AnalysisPlan, schema: DatasetSchemaLike) -> None:
-    """Validate that all referenced columns exist, have compatible types,
-    and only use features supported by the current engine milestone.
-    """
-    if plan.group_by is not None:
-        raise PlanValidationError(
-            "group_by is not yet supported in Milestone 1 (ungrouped sum + duplicates only)."
-        )
-    if plan.id_column is not None:
-        raise PlanValidationError(
-            "id_column is not yet supported in Milestone 1 (ungrouped sum + duplicates only)."
-        )
-
+    """Validate that all referenced columns exist and have compatible types."""
     cols = schema.columns
-    referenced: list[tuple[str, str]] = [
-        ("metric.column", plan.metric.column),
-        ("date_column", plan.date_column),
-    ]
+    referenced: list[tuple[str, str]] = [("date_column", plan.date_column)]
+    numeric_required: list[tuple[str, str]] = []
+
+    if isinstance(plan.metric, (SumMetric, AvgMetric)):
+        referenced.append(("metric.column", plan.metric.column))
+        numeric_required.append(("metric.column", plan.metric.column))
+    elif isinstance(plan.metric, CountMetric):
+        if plan.metric.column is not None:
+            referenced.append(("metric.column", plan.metric.column))
+    elif isinstance(plan.metric, RatioMetric):
+        referenced.append(("metric.numerator", plan.metric.numerator))
+        referenced.append(("metric.denominator", plan.metric.denominator))
+        numeric_required.append(("metric.numerator", plan.metric.numerator))
+        numeric_required.append(("metric.denominator", plan.metric.denominator))
+
+    if plan.group_by is not None:
+        referenced.append(("group_by", plan.group_by))
+    if plan.id_column is not None:
+        referenced.append(("id_column", plan.id_column))
     for idx, flt in enumerate(plan.filters):
         referenced.append((f"filters[{idx}].column", flt.column))
 
@@ -120,10 +148,11 @@ def validate_plan_against_schema(plan: AnalysisPlan, schema: DatasetSchemaLike) 
             f"Unknown column(s) in plan: {', '.join(missing)}. Available columns: {available}"
         )
 
-    if not cols[plan.metric.column].is_numeric:
-        raise PlanValidationError(
-            f"Metric column '{plan.metric.column}' must be numeric"
-        )
+    for field_name, col in numeric_required:
+        if not cols[col].is_numeric:
+            raise PlanValidationError(
+                f"Metric column '{col}' ({field_name}) must be numeric"
+            )
 
     if not cols[plan.date_column].is_temporal:
         raise PlanValidationError(
@@ -132,6 +161,6 @@ def validate_plan_against_schema(plan: AnalysisPlan, schema: DatasetSchemaLike) 
 
     if cols[plan.date_column].has_ambiguous_dates:
         raise PlanValidationError(
-            f"Date column '{plan.date_column}' contains ambiguous slash dates "
+            f"Date column '{plan.date_column}' contains ambiguous non-ISO dates "
             f"(e.g. '03/04/2026' could be MM/DD/YYYY or DD/MM/YYYY); use ISO YYYY-MM-DD."
         )

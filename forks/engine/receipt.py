@@ -1,12 +1,14 @@
 from __future__ import annotations
 
 import importlib.metadata
+import os
 import platform
+import tempfile
 from decimal import Decimal
 from pathlib import Path
 from typing import Literal, Optional
 
-from pydantic import BaseModel, ConfigDict
+from pydantic import BaseModel, ConfigDict, Field
 
 from forks import __version__ as FORKS_VERSION
 from forks.engine.loader import compute_file_sha256
@@ -24,6 +26,17 @@ class VersionsInfo(BaseModel):
     sqlglot: str
 
 
+class GroupBreakdownRecord(BaseModel):
+    model_config = ConfigDict(extra="forbid", frozen=True)
+
+    group: str
+    before_rows: int
+    after_rows: int
+    before_value: Optional[Decimal]
+    after_value: Optional[Decimal]
+    pct_change: Optional[Decimal]
+
+
 class QueryExecutionRecord(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
@@ -34,6 +47,9 @@ class QueryExecutionRecord(BaseModel):
     before_value: Optional[Decimal]
     after_value: Optional[Decimal]
     pct_change: Optional[Decimal]
+    group_sql: Optional[str] = None
+    group_params: tuple[str, ...] = Field(default_factory=tuple)
+    groups: tuple[GroupBreakdownRecord, ...] = Field(default_factory=tuple)
 
 
 class ForkRecord(BaseModel):
@@ -51,6 +67,7 @@ class AnalyticalChoices(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
 
     exclusion_null_handling: Literal["keep_nulls"] = "keep_nulls"
+    blank_group_handling: Literal["label_unknown"] = "label_unknown"
     timezone: str = "UTC"
     negative_baseline_formula: Literal["(after - before) / abs(before) * 100"] = (
         "(after - before) / abs(before) * 100"
@@ -76,7 +93,17 @@ class Receipt(BaseModel):
         return self.model_dump_json(indent=indent)
 
     def write_json(self, path: Path) -> None:
-        path.write_text(self.to_json() + "\n", encoding="utf-8")
+        path.parent.mkdir(parents=True, exist_ok=True)
+        payload = self.to_json() + "\n"
+        fd, tmp_name = tempfile.mkstemp(dir=str(path.parent), prefix=".forks_receipt_")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-8") as fh:
+                fh.write(payload)
+            os.replace(tmp_name, path)
+        except Exception:
+            if os.path.exists(tmp_name):
+                os.unlink(tmp_name)
+            raise
 
     @classmethod
     def read_json(cls, path: Path) -> Receipt:

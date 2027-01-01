@@ -21,6 +21,9 @@ dev = [
     "mypy>=1.10.0",
 ]
 
+[project.scripts]
+forks = "forks.cli:main"
+
 [tool.setuptools.packages.find]
 include = ["forks*"]
 
