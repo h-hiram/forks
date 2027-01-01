@@ -274,7 +274,26 @@ class TestHandCalculatedEndToEnd:
 
         receipt_ok = run_analysis(csv_path, plan, VerdictConfig(min_rows=20))
         assert receipt_ok.baseline.pct_change == Decimal("50")
-        assert receipt_ok.verdict == Verdict.HOLDS
+        # Because the status filter is marked testable=True, removing it includes 10 x $99
+        # refunded rows in Oct ($1190 -> $300 = -74.79%), flipping the verdict to Depends.
+        assert receipt_ok.verdict == Verdict.DEPENDS
+        status_fork = next(f for f in receipt_ok.forks if f.rule == "filter:status")
+        assert status_fork.applied is True
+        assert status_fork.triggered_depends is True
+
+        # With testable=False, the filter is locked and not perturbed -> Holds.
+        locked_plan = _default_plan(
+            filters=(
+                FilterSpec(
+                    column="status",
+                    op="not_in",
+                    values=("refunded", "cancelled"),
+                    testable=False,
+                ),
+            )
+        )
+        receipt_locked = run_analysis(csv_path, locked_plan, VerdictConfig(min_rows=20))
+        assert receipt_locked.verdict == Verdict.HOLDS
 
 
 class TestReceiptAndReplay:
@@ -381,7 +400,7 @@ class TestPlanValidationAndSecurity:
         finally:
             loaded.close()
 
-    def test_rejects_unsupported_group_by_and_id_column_in_milestone1(
+    def test_rejects_unknown_group_by_and_id_column(
         self, tmp_path: Path
     ) -> None:
         csv_path = _write_csv(
@@ -396,7 +415,7 @@ class TestPlanValidationAndSecurity:
                 }
             ],
         )
-        with pytest.raises(PlanValidationError, match="group_by"):
+        with pytest.raises(PlanValidationError, match="Unknown column"):
             run_analysis(
                 csv_path,
                 AnalysisPlan(
@@ -404,10 +423,10 @@ class TestPlanValidationAndSecurity:
                     date_column="order_date",
                     before=DateRange(start=date(2026, 10, 1), end=date(2026, 10, 31)),
                     after=DateRange(start=date(2026, 11, 1), end=date(2026, 11, 30)),
-                    group_by="region",
+                    group_by="nonexistent_region",
                 ),
             )
-        with pytest.raises(PlanValidationError, match="id_column"):
+        with pytest.raises(PlanValidationError, match="Unknown column"):
             run_analysis(
                 csv_path,
                 AnalysisPlan(
@@ -415,7 +434,7 @@ class TestPlanValidationAndSecurity:
                     date_column="order_date",
                     before=DateRange(start=date(2026, 10, 1), end=date(2026, 10, 31)),
                     after=DateRange(start=date(2026, 11, 1), end=date(2026, 11, 30)),
-                    id_column="order_id",
+                    id_column="nonexistent_id",
                 ),
             )
 
