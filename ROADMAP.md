@@ -16,25 +16,18 @@ This document tracks what is built in Forks and what comes next, from the core P
 - Replayable `.forks.json` receipts with dataset SHA-256, compiled SQL, bound parameters, thresholds, analytical choices, and runtime versions.
 - CLI (`forks run` and `forks replay`).
 
----
+### Security Suite, Saved Definitions & Root-Cause Analysis
+- Adversarial security suite (`tests/test_attacks.py`) covering SQLi headers/values, prompt-injected cells, CSV formulas, DuckDB lockdown escapes, YAML `safe_load` RCE protection, SSRF checks, and receipt tampering.
+- `definitions.yaml` semantic layer (`load_definitions`, `save_definitions`, `lock_filter_definition`, `apply_definitions_to_plan`) with receipt provenance verified on replay.
+- Segment driver breakdown (`delta`, `contribution_pct`) and Simpson's paradox detection.
 
-## Milestone 3 — Security Suite, Saved Definitions & Root-Cause Analysis
-
-- **Adversarial security test suite (`tests/test_attacks.py`):**
-  - Malicious column names (`SQLi` payloads, quotes, semicolons).
-  - Prompt-injection strings inside CSV cells.
-  - CSV formula injection (`=CMD|...`, `+`, `-`, `@`).
-  - DuckDB lockdown escape attempts (`read_csv_auto`, `SET enable_external_access = true`, extension loading).
-- **Saved definitions (`definitions.yaml`):**
-  - Store reusable metric definitions and locked filters (for example, what counts as an active customer or excluded order status) so users don't repeat them on every run.
-  - Record any active definition overrides inside the receipt.
-- **Root-cause segment analysis:**
-  - Rank which `group_by` segments drove the overall change.
-  - Detect **Simpson's paradox** (when the overall trend and every individual segment move in opposite directions).
+### Local PII Scanner & Schema-Only LLM Plan Adapter
+- Local PII scanner (`scan_pii_and_sanitize`, `forks scan-pii`) detecting emails, phones, SSNs, Luhn-valid credit cards, IPv4s, and DOBs by column name (`snake_case` & `camelCase`) and cell values.
+- Schema-only LLM planner (`generate_plan`, `ask_csv`, `OpenAICompatibleClient`) with zero raw rows or PII values sent to the model, strict Pydantic validation, and deterministic plain-English summaries.
 
 ---
 
-## Milestone 4 — Direct Read-Only Database Connections & Multi-Table Joins
+## Next — Direct Read-Only Database Connections & Multi-Table Joins
 
 - **`DataSource` abstraction (`forks/engine/sources.py`):**
   - Keep CSV files working with zero setup.
@@ -44,17 +37,6 @@ This document tracks what is built in Forks and what comes next, from the core P
 - **Multi-table joins + Join Fan-Out Detector:**
   - Allow joining a fact table to dimension tables in `AnalysisPlan`.
   - Automatically compare row counts before and after every join and flag silent many-to-many row duplication as a critical fork.
-
----
-
-## Milestone 5 — Natural-Language Plan Adapter & PII Guard
-
-- **PII scanner (runs locally before any LLM call):**
-  - Flags columns that look like emails, phone numbers, national IDs, or free-text personal data and redacts/excludes them from prompts.
-- **Schema-only LLM adapter:**
-  - Sends only sanitized schema metadata (column names, types, low-cardinality category values, and saved `definitions.yaml`) — never raw rows.
-  - Outputs a strict `AnalysisPlan` JSON validated by Pydantic before touching the database.
-  - Generates a short plain-English summary built strictly from the verified baseline, fork verdicts, and group breakdown.
 
 ---
 
