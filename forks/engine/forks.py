@@ -18,6 +18,7 @@ from forks.engine.compile import (
     compile_metric_comparison,
     compile_repeating_ids_probe,
 )
+from forks.engine.definitions import DefinitionsFile, apply_definitions_to_plan
 from forks.engine.loader import LoadedDataset, load_csv
 from forks.engine.plan import (
     AnalysisPlan,
@@ -34,6 +35,7 @@ from forks.engine.receipt import (
     Receipt,
     current_versions,
 )
+from forks.engine.root_cause import analyze_root_cause
 from forks.engine.verdict import (
     DECIMAL_PREC,
     DECIMAL_ROUNDING,
@@ -308,70 +310,100 @@ def _run_fork_rules(
     return evaluations, records
 
 
+def _run_analysis_loaded(
+    *,
+    loaded: LoadedDataset,
+    plan: AnalysisPlan,
+    config: Optional[VerdictConfig] = None,
+    definitions: Optional[DefinitionsFile] = None,
+) -> Receipt:
+    """Execute full analysis on an already-loaded, locked DuckDB dataset snapshot."""
+    verdict_config = config if config is not None else VerdictConfig()
+    effective_plan = plan
+    applied_defs: tuple[str, ...] = ()
+    if definitions is not None:
+        effective_plan, applied_defs = apply_definitions_to_plan(plan, definitions)
+
+    validate_plan_against_schema(effective_plan, loaded.schema)
+
+    date_col_info = loaded.schema.columns[effective_plan.date_column]
+    utc_offset = date_col_info.utc_offset_minutes if date_col_info.is_timestamptz else None
+    tz_label = date_col_info.timezone_label if date_col_info.is_timestamptz else "UTC"
+
+    baseline_summary, baseline_record = _execute_query(
+        loaded.connection,
+        effective_plan,
+        QueryOptions(),
+        utc_offset_minutes=utc_offset,
+    )
+
+    baseline_sufficient = (
+        baseline_summary.before_rows >= verdict_config.min_rows
+        and baseline_summary.after_rows >= verdict_config.min_rows
+        and baseline_summary.pct_change is not None
+    )
+
+    if not baseline_sufficient:
+        fork_evaluations: list[ForkEvaluation] = []
+        fork_records: list[ForkRecord] = [
+            _skipped_fork(
+                "duplicates",
+                "Skipped because baseline did not meet minimum data requirements.",
+            )
+        ]
+    else:
+        fork_evaluations, fork_records = _run_fork_rules(
+            loaded=loaded,
+            plan=effective_plan,
+            baseline_summary=baseline_summary,
+            verdict_config=verdict_config,
+            utc_offset_minutes=utc_offset,
+        )
+
+    decision = decide_verdict(baseline_summary, fork_evaluations, verdict_config)
+    root_cause = analyze_root_cause(
+        baseline=baseline_summary,
+        groups=baseline_record.groups,
+        metric_op=effective_plan.metric.op,
+        config=verdict_config,
+    )
+
+    return Receipt(
+        versions=current_versions(),
+        dataset_filename=loaded.schema.filename,
+        dataset_sha256=loaded.schema.sha256,
+        thresholds=verdict_config,
+        analytical_choices=AnalyticalChoices(
+            exclusion_null_handling="keep_nulls",
+            blank_group_handling="label_unknown",
+            timezone=tz_label,
+        ),
+        applied_definitions=applied_defs,
+        plan=effective_plan,
+        baseline=baseline_record,
+        root_cause=root_cause,
+        forks=tuple(fork_records),
+        verdict=decision.verdict,
+        verdict_reason=decision.reason,
+    )
+
+
 def run_analysis(
     csv_path: Path,
     plan: AnalysisPlan,
     config: Optional[VerdictConfig] = None,
+    definitions: Optional[DefinitionsFile] = None,
 ) -> Receipt:
     """End-to-end analysis:
-    load & lock DuckDB -> validate plan -> baseline -> all applicable forks -> verdict -> receipt.
+    load & lock DuckDB -> apply definitions -> validate plan -> baseline -> forks -> receipt.
     """
-    verdict_config = config if config is not None else VerdictConfig()
     loaded = load_csv(csv_path)
     try:
-        validate_plan_against_schema(plan, loaded.schema)
-
-        date_col_info = loaded.schema.columns[plan.date_column]
-        utc_offset = date_col_info.utc_offset_minutes if date_col_info.is_timestamptz else None
-        tz_label = date_col_info.timezone_label if date_col_info.is_timestamptz else "UTC"
-
-        baseline_summary, baseline_record = _execute_query(
-            loaded.connection,
-            plan,
-            QueryOptions(),
-            utc_offset_minutes=utc_offset,
-        )
-
-        baseline_sufficient = (
-            baseline_summary.before_rows >= verdict_config.min_rows
-            and baseline_summary.after_rows >= verdict_config.min_rows
-            and baseline_summary.pct_change is not None
-        )
-
-        if not baseline_sufficient:
-            fork_evaluations: list[ForkEvaluation] = []
-            fork_records: list[ForkRecord] = [
-                _skipped_fork(
-                    "duplicates",
-                    "Skipped because baseline did not meet minimum data requirements.",
-                )
-            ]
-        else:
-            fork_evaluations, fork_records = _run_fork_rules(
-                loaded=loaded,
-                plan=plan,
-                baseline_summary=baseline_summary,
-                verdict_config=verdict_config,
-                utc_offset_minutes=utc_offset,
-            )
-
-        decision = decide_verdict(baseline_summary, fork_evaluations, verdict_config)
-
-        return Receipt(
-            versions=current_versions(),
-            dataset_filename=loaded.schema.filename,
-            dataset_sha256=loaded.schema.sha256,
-            thresholds=verdict_config,
-            analytical_choices=AnalyticalChoices(
-                exclusion_null_handling="keep_nulls",
-                blank_group_handling="label_unknown",
-                timezone=tz_label,
-            ),
+        return _run_analysis_loaded(
+            loaded=loaded,
             plan=plan,
-            baseline=baseline_record,
-            forks=tuple(fork_records),
-            verdict=decision.verdict,
-            verdict_reason=decision.reason,
+            config=config,
+            definitions=definitions,
         )
     finally:
         loaded.close()

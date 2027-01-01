@@ -9,7 +9,10 @@ from typing import Optional
 import duckdb
 from pydantic import ValidationError
 
+from forks.engine.definitions import DefinitionsError, load_definitions
 from forks.engine.forks import run_analysis
+from forks.engine.loader import load_csv
+from forks.engine.pii import scan_pii_and_sanitize
 from forks.engine.plan import AnalysisPlan, PlanValidationError
 from forks.engine.receipt import Receipt, replay_receipt
 from forks.engine.verdict import VerdictConfig, fmt_decimal
@@ -26,6 +29,8 @@ def _print_receipt_summary(receipt: Receipt) -> None:
     print(f"Dataset : {receipt.dataset_filename} (sha256={receipt.dataset_sha256[:12]}...)")
     print(f"Metric  : {receipt.plan.metric.op} | Verdict: {receipt.verdict.value}")
     print(f"Reason  : {receipt.verdict_reason}")
+    if receipt.applied_definitions:
+        print(f"Defs    : {', '.join(receipt.applied_definitions)}")
     print()
     print(
         f"Baseline: before={_fmt_opt(b.before_value)} ({b.before_rows} rows) -> "
@@ -40,6 +45,23 @@ def _print_receipt_summary(receipt: Receipt) -> None:
                 f"  - {g.group}: {_fmt_opt(g.before_value)} ({g.before_rows}) -> "
                 f"{_fmt_opt(g.after_value)} ({g.after_rows}) | {_fmt_opt(g.pct_change, '%')}"
             )
+
+    if receipt.root_cause is not None:
+        rc = receipt.root_cause
+        if rc.simpsons_paradox and rc.simpsons_paradox_reason:
+            print(f"\nALERT   : {rc.simpsons_paradox_reason}")
+        if rc.top_drivers:
+            print("\nTop Segment Drivers:")
+            for d in rc.top_drivers[:5]:
+                contrib = (
+                    f", contrib={_fmt_opt(d.contribution_pct, '%')}"
+                    if d.contribution_pct is not None
+                    else ""
+                )
+                print(
+                    f"  - {d.group}: delta={_fmt_opt(d.delta)}{contrib} "
+                    f"(change={_fmt_opt(d.pct_change, '%')})"
+                )
 
     print("\nForks:")
     for f in receipt.forks:
@@ -63,6 +85,12 @@ def _build_parser() -> argparse.ArgumentParser:
     run_p = sub.add_parser("run", help="Run a validated plan JSON against a CSV.")
     run_p.add_argument("csv_path", type=Path, help="Path to the input CSV file.")
     run_p.add_argument("--plan", type=Path, required=True, help="Path to the AnalysisPlan JSON.")
+    run_p.add_argument(
+        "--definitions",
+        type=Path,
+        default=None,
+        help="Optional path to a definitions.yaml file.",
+    )
     run_p.add_argument(
         "--pp-tolerance",
         type=Decimal,
@@ -92,6 +120,9 @@ def _build_parser() -> argparse.ArgumentParser:
     rep_p.add_argument("receipt_path", type=Path, help="Path to the saved receipt JSON.")
     rep_p.add_argument("csv_path", type=Path, help="Path to the CSV file to verify against.")
 
+    pii_p = sub.add_parser("scan-pii", help="Scan a CSV locally for PII columns and values.")
+    pii_p.add_argument("csv_path", type=Path, help="Path to the input CSV file.")
+
     return parser
 
 
@@ -102,12 +133,13 @@ def main(argv: Optional[list[str]] = None) -> int:
     try:
         if args.command == "run":
             plan = AnalysisPlan.model_validate_json(args.plan.read_text(encoding="utf-8"))
+            defs = load_definitions(args.definitions) if args.definitions is not None else None
             config = VerdictConfig(
                 pp_tolerance=args.pp_tolerance,
                 min_meaningful_change_pp=args.min_meaningful_pp,
                 min_rows=args.min_rows,
             )
-            receipt = run_analysis(args.csv_path, plan, config)
+            receipt = run_analysis(args.csv_path, plan, config, definitions=defs)
             _print_receipt_summary(receipt)
             if args.out is not None:
                 receipt.write_json(args.out)
@@ -125,10 +157,26 @@ def main(argv: Optional[list[str]] = None) -> int:
             for m in result.mismatches:
                 print(f"  - {m}")
             return 1
+
+        if args.command == "scan-pii":
+            loaded = load_csv(args.csv_path)
+            try:
+                sanitized = scan_pii_and_sanitize(loaded)
+            finally:
+                loaded.close()
+            print(f"Dataset: {sanitized.filename} ({sanitized.row_count} rows)")
+            if not sanitized.pii_warnings:
+                print("PII Warnings: none")
+            else:
+                print("PII Warnings:")
+                for w in sanitized.pii_warnings:
+                    print(f"  - {w.column} ({', '.join(w.pii_types)}): {w.reason}")
+            return 0
     except (
-        FileNotFoundError,
+        OSError,
         ValidationError,
         PlanValidationError,
+        DefinitionsError,
         InvalidOperation,
         duckdb.Error,
         ValueError,

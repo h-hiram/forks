@@ -13,6 +13,7 @@ from pydantic import BaseModel, ConfigDict, Field
 from forks import __version__ as FORKS_VERSION
 from forks.engine.loader import compute_file_sha256
 from forks.engine.plan import AnalysisPlan
+from forks.engine.root_cause import RootCauseSummary
 from forks.engine.verdict import Verdict, VerdictConfig
 
 
@@ -83,8 +84,10 @@ class Receipt(BaseModel):
     dataset_sha256: str
     thresholds: VerdictConfig
     analytical_choices: AnalyticalChoices
+    applied_definitions: tuple[str, ...] = Field(default_factory=tuple)
     plan: AnalysisPlan
     baseline: QueryExecutionRecord
+    root_cause: Optional[RootCauseSummary] = None
     forks: tuple[ForkRecord, ...]
     verdict: Verdict
     verdict_reason: str
@@ -166,8 +169,24 @@ def replay_receipt(receipt_path: Path, csv_path: Path) -> ReplayResult:
         )
     if replayed.analytical_choices != original.analytical_choices:
         mismatches.append("Analytical choices differed on replay.")
+    # Verify every claimed locked_filter definition in original.applied_definitions
+    # actually exists as a locked (testable=False) filter in original.plan.filters.
+    for def_label in original.applied_definitions:
+        if def_label.startswith("locked_filter:"):
+            parts = def_label.split(":", 2)
+            if len(parts) != 3 or not any(
+                f.column == parts[1] and f.op == parts[2] and not f.testable
+                for f in original.plan.filters
+            ):
+                mismatches.append(
+                    f"Applied definition '{def_label}' is not backed by a locked filter in plan."
+                )
+        else:
+            mismatches.append(f"Unrecognized applied definition label: '{def_label}'.")
     if replayed.baseline != original.baseline:
         mismatches.append("Baseline execution record differed on replay.")
+    if replayed.root_cause != original.root_cause:
+        mismatches.append("Root-cause summary differed on replay.")
     if replayed.forks != original.forks:
         mismatches.append("Fork execution records differed on replay.")
     if replayed.verdict != original.verdict:
